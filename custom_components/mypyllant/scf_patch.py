@@ -77,6 +77,23 @@ def apply() -> None:
     if getattr(myPyllant.api, "_scf_patch_applied", False):
         return
 
+    # From myPyllant 0.9.17 on (base-lib PR #160) the 'scf' control identifier is
+    # supported natively. In that case do NOT redefine the enum class — rebinding a
+    # second, look-alike class into api/enums would risk `is`-identity mismatches with
+    # the library's own references. Just make sure the API base URL is present and bail.
+    try:
+        myPyllant.enums.ControlIdentifier(SCF)
+        native_scf = True
+    except ValueError:
+        native_scf = False
+    if native_scf:
+        API_URL_BASE.setdefault(SCF, SCF_API_URL_BASE)
+        myPyllant.api._scf_patch_applied = True
+        _LOGGER.debug(
+            "myPyllant supports control identifier '%s' natively; enum patch skipped", SCF
+        )
+        return
+
     # API_URL_BASE is a dict and is shared as an OBJECT via `from ... import`. Mutating it
     # in place therefore takes effect in both const.py and api.py — no rebind needed.
     API_URL_BASE.setdefault(SCF, SCF_API_URL_BASE)
