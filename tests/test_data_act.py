@@ -25,14 +25,17 @@ from custom_components.mypyllant.const import (
     SERVICE_DATA_ACT_EXPORT,
 )
 from custom_components.mypyllant.data_act import (
+    create_data_act_sensors,
     DataActCoordinator,
     nightly_minute,
     parse_export,
     SERIES_NAMES,
+    split_backup_heater_meters,
     statistic_slug,
     store_export,
     stored_exports,
 )
+from custom_components.mypyllant.scf import ScfSystem
 from custom_components.mypyllant.sensor import DataSensor
 from tests.utils import get_config_entry, test_user_input
 
@@ -96,6 +99,93 @@ def test_parse_export_uses_previous_export(tmp_path: Path) -> None:
     key = ("system", "serial", "CONSUMED_ELECTRICAL_ENERGY", "HEATING")
     assert data.energy_total(key) == 2000.0
     assert parse_export(tmp_path, DataActExport()) is None
+
+
+def heat_pump_export(day: int, heat_pump: float, backup_heater: float) -> DataActExport:
+    """
+    Heat pump and backup heater meters with the same serial number, as sent by scf (iQconnect) systems
+    """
+
+    def record(generator_type: str, value: float) -> DataActRecord:
+        return DataActRecord(
+            topic="end-user-system-emf.inbound",
+            timestamp=datetime.datetime(2026, 12, day, 12, tzinfo=datetime.UTC),
+            message_value={
+                "eventPayload": {
+                    "systemId": "system",
+                    "deviceSerialNumber": "serial",
+                    "emfHeatGeneratorType": generator_type,
+                    "energyType": "CONSUMED_ELECTRICAL_ENERGY",
+                    "operationMode": "HEATING",
+                    "energyValue": value,
+                }
+            },
+        )
+
+    return DataActExport(
+        system_ids=["system"],
+        records=[
+            record("HEAT_PUMP", heat_pump),
+            record("ELECTRICAL_BACKUP_HEATER", backup_heater),
+        ],
+    )
+
+
+HEAT_PUMP_KEY = ("system", "serial", "CONSUMED_ELECTRICAL_ENERGY", "HEATING")
+BACKUP_HEATER_KEY = ("system", "serial_EBH", "CONSUMED_ELECTRICAL_ENERGY", "HEATING")
+
+
+def test_split_backup_heater_meters() -> None:
+    export = heat_pump_export(1, 2000.0, 0.0)
+    # Without the split, the backup heater's reading replaces the heat pump's
+    assert export.parse().latest_energy_readings()[HEAT_PUMP_KEY].value == 0.0
+
+    readings = split_backup_heater_meters(export).parse().latest_energy_readings()
+    assert readings[HEAT_PUMP_KEY].value == 2000.0
+    assert readings[BACKUP_HEATER_KEY].value == 0.0
+    assert readings[BACKUP_HEATER_KEY].ebus_id == "EBH"
+    # The export itself is unchanged, it's stored as downloaded
+    payload = export.records[1].message_value["eventPayload"]
+    assert payload["deviceSerialNumber"] == "serial"
+    assert "ebusId" not in payload
+
+
+def test_split_backup_heater_meters_without_backup_heater() -> None:
+    export = energy_export(1, 1000.0)
+    assert split_backup_heater_meters(export) is export
+
+
+def test_parse_export_splits_backup_heater(tmp_path: Path) -> None:
+    store_export(tmp_path, heat_pump_export(1, 1000.0, 5000.0))
+    store_export(tmp_path, heat_pump_export(2, 3000.0, 5000.0))
+    data = parse_export(tmp_path)
+    assert data is not None
+    assert data.energy_total(HEAT_PUMP_KEY) == 2000.0
+    assert data.energy_total(BACKUP_HEATER_KEY) == 0.0
+
+
+def test_data_act_sensors_for_scf_system() -> None:
+    data = split_backup_heater_meters(heat_pump_export(1, 2000.0, 0.0)).parse()
+    coordinator = mock.Mock(data=data, energy_meters=data.latest_energy_readings())
+    system_coordinator = mock.Mock(
+        data=[],
+        scf_systems=[
+            ScfSystem(system_id="system", home_name="Home", nomenclature="iQconnect")
+        ],
+    )
+    sensors = create_data_act_sensors(coordinator, system_coordinator)
+    names = {s.name for s in sensors}
+    assert "Home Consumed Electrical Energy Heating Total" in names
+    assert "Home EBH Consumed Electrical Energy Heating Total" in names
+    assert len({s.unique_id for s in sensors}) == len(sensors)
+    for sensor in sensors:
+        device_info = sensor.device_info
+        assert device_info is not None
+        assert device_info.identifiers == {(DOMAIN, "scf_system")}
+
+    # Systems that are neither classic nor scf get no sensors
+    system_coordinator.scf_systems = []
+    assert create_data_act_sensors(coordinator, system_coordinator) == []
 
 
 def test_statistic_slug() -> None:

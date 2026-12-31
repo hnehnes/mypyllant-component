@@ -12,7 +12,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -48,6 +48,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
 )
 from myPyllant.data_act import (
+    EMF_TOPIC,
     DataActData,
     DataActExport,
     DeviceSummary,
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from myPyllant.models import Device, System
 
     from .coordinator import SystemCoordinator
+    from .scf import ScfSystem
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,6 +128,47 @@ def load_export(path: Path) -> DataActExport:
         return DataActExport.from_dict(json.load(fh))
 
 
+BACKUP_HEATER_GENERATOR_TYPE = "ELECTRICAL_BACKUP_HEATER"
+BACKUP_HEATER_EBUS_ID = "EBH"
+
+
+def split_backup_heater_meters(export: DataActExport) -> DataActExport:
+    """
+    Gives the energy meters of an electrical backup heater their own key
+
+    Heat pumps send the backup heater's meters with their own serial number, only `emfHeatGeneratorType` tells
+    them apart. myPyllant's `EnergyKey` doesn't include it (signalkraft/myPyllant#193), so the backup heater's
+    readings would replace the heat pump's. The stored export is not changed.
+    """
+    records = []
+    changed = False
+    for record in export.records:
+        payload = (
+            record.message_value.get("eventPayload")
+            if record.topic == EMF_TOPIC and isinstance(record.message_value, dict)
+            else None
+        )
+        if (
+            isinstance(payload, dict)
+            and payload.get("emfHeatGeneratorType") == BACKUP_HEATER_GENERATOR_TYPE
+            and payload.get("deviceSerialNumber")
+        ):
+            ebus_id = payload.get("ebusId")
+            payload = {
+                **payload,
+                "deviceSerialNumber": f"{payload['deviceSerialNumber']}_{BACKUP_HEATER_EBUS_ID}",
+                "ebusId": f"{ebus_id} {BACKUP_HEATER_EBUS_ID}"
+                if ebus_id
+                else BACKUP_HEATER_EBUS_ID,
+            }
+            record = replace(
+                record, message_value={**record.message_value, "eventPayload": payload}
+            )
+            changed = True
+        records.append(record)
+    return replace(export, records=records) if changed else export
+
+
 def parse_export(
     directory: Path, export: DataActExport | None = None
 ) -> DataActData | None:
@@ -143,7 +186,9 @@ def parse_export(
         return None
     previous_files = [f for f in files if f.name < export.file_name]
     previous = load_export(previous_files[-1]) if previous_files else None
-    return export.parse(previous)
+    return split_backup_heater_meters(export).parse(
+        split_backup_heater_meters(previous) if previous else None
+    )
 
 
 def nightly_minute(entry_id: str) -> int:
@@ -214,6 +259,26 @@ def store_and_parse_export(
 
 def find_system(system_coordinator: SystemCoordinator, system_id: str) -> System | None:
     return next((s for s in system_coordinator.data or [] if s.id == system_id), None)
+
+
+def find_scf_system(
+    system_coordinator: SystemCoordinator, system_id: str
+) -> ScfSystem | None:
+    return next(
+        (
+            s
+            for s in getattr(system_coordinator, "scf_systems", None) or []
+            if s.system_id == system_id
+        ),
+        None,
+    )
+
+
+def has_system(system_coordinator: SystemCoordinator, system_id: str) -> bool:
+    return (
+        find_system(system_coordinator, system_id) is not None
+        or find_scf_system(system_coordinator, system_id) is not None
+    )
 
 
 def find_device(
@@ -319,6 +384,12 @@ class DataActEntity(CoordinatorEntity[DataActCoordinator]):
         super().__init__(coordinator)
         self.system_id = system_id
         self.system = find_system(system_coordinator, system_id)
+        # scf (iQconnect) systems have no System or devices, their entities belong to the scf device
+        self.scf_system = (
+            find_scf_system(system_coordinator, system_id)
+            if self.system is None
+            else None
+        )
         self.de_index: int | None
         self.device: Device | None
         self.de_index, self.device = find_device(
@@ -327,12 +398,18 @@ class DataActEntity(CoordinatorEntity[DataActCoordinator]):
         self.ebus_id = ebus_id
 
     @property
+    def home_name(self) -> str:
+        if self.scf_system is not None:
+            return self.scf_system.home_name
+        return home_name(self.system)
+
+    @property
     def name_prefix(self) -> str:
         if self.device is not None:
-            return f"{home_name(self.system)} Device {self.de_index} {self.device.name_display}"
+            return f"{self.home_name} Device {self.de_index} {self.device.name_display}"
         if self.ebus_id:
-            return f"{home_name(self.system)} {self.ebus_id}"
-        return home_name(self.system)
+            return f"{self.home_name} {self.ebus_id}"
+        return self.home_name
 
     @property
     def id_infix(self) -> str:
@@ -350,6 +427,8 @@ class DataActEntity(CoordinatorEntity[DataActCoordinator]):
                     (DOMAIN, f"{self.system_id}_device_{self.device.device_uuid}")
                 }
             )
+        if self.scf_system is not None:
+            return DeviceInfo(identifiers={(DOMAIN, f"scf_{self.system_id}")})
         return DeviceInfo(identifiers={(DOMAIN, f"{self.system_id}_home")})
 
     @property
@@ -657,7 +736,7 @@ def create_data_act_sensors(
         return []
     sensors: list[SensorEntity] = []
     for system_id in data.system_ids:
-        if find_system(system_coordinator, system_id) is None:
+        if not has_system(system_coordinator, system_id):
             continue
         sensors.append(DataActExportSensor(coordinator, system_coordinator, system_id))
         for key in coordinator.energy_meters:
@@ -702,7 +781,7 @@ def create_data_act_binary_sensors(
         DataActLoadLimitationBinarySensor(coordinator, system_coordinator, s.system_id)
         for s in coordinator.data.system_summaries
         if s.load_limitation_active is not None
-        and find_system(system_coordinator, s.system_id) is not None
+        and has_system(system_coordinator, s.system_id)
     ]
 
 
